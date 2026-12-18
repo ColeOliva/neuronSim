@@ -383,6 +383,44 @@ input[type="range"]::-moz-range-thumb { width: 9px; height: 9px; border: 2px sol
 .footer-logo { display: grid; place-items: center; width: 17px; height: 17px; color: #7dd5c8; border: 1px solid rgba(100, 215, 197, .35); border-radius: 4px; font: 700 10px var(--display); }
 .footer-divider { color: #3e4b60; }
 
+/* Live 512-Neuron Streaming Additions */
+.live-bar { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.live-actions-spacer { flex: 1; }
+.opto-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font: 500 9px var(--mono);
+  letter-spacing: .05em;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .15s, box-shadow .15s;
+}
+.opto-button.chr2 { color: #99e2ff; background: rgba(59, 196, 255, .14); border: 1px solid rgba(59, 196, 255, .45); }
+.opto-button.chr2:hover { background: rgba(59, 196, 255, .28); box-shadow: 0 0 14px rgba(59, 196, 255, .22); }
+.opto-button.nphr { color: #ffd485; background: rgba(255, 174, 66, .13); border: 1px solid rgba(255, 174, 66, .42); }
+.opto-button.nphr:hover { background: rgba(255, 174, 66, .26); box-shadow: 0 0 14px rgba(255, 174, 66, .22); }
+.inspector-tabs.four-tabs { grid-template-columns: repeat(4, 1fr); }
+.inspector-tabs.four-tabs button { font-size: 7.5px; gap: 3px; padding: 0 4px; }
+.hud-drug { color: #ff9cb8; border-color: rgba(255, 118, 158, .48); background: rgba(65, 14, 30, .72); }
+.cluster-probe-label {
+  padding: 2px 6px;
+  border-radius: 3px;
+  border: 1px solid rgba(99, 216, 230, .55);
+  background: rgba(8, 15, 26, .85);
+  color: #8debf7;
+  font: 500 8px var(--mono);
+  letter-spacing: .08em;
+  white-space: nowrap;
+}
+.analytics-grid.three-col { grid-template-columns: 1.15fr 1.15fr 0.85fr; }
+.live-canvas { display: block; width: 100%; height: 158px; border: 1px solid rgba(165, 184, 213, .1); border-radius: 6px; cursor: crosshair; }
+.lab-tip { margin-top: 8px; padding: 9px 10px; border-radius: 6px; border: 1px solid rgba(108, 211, 197, .2); background: rgba(108, 211, 197, .06); color: #9eb5c4; font-size: 9.5px; line-height: 1.48; }
+.lab-tip b { color: #7ae2d2; }
+
 .dialog-backdrop { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; padding: 20px; background: rgba(3, 7, 13, .74); backdrop-filter: blur(7px); }
 .about-dialog { position: relative; width: min(490px, 100%); padding: 26px; border: 1px solid rgba(165, 184, 213, .22); border-radius: 10px; background: linear-gradient(145deg, #152033, #0d1521); box-shadow: 0 25px 90px rgba(0, 0, 0, .5); }
 .about-dialog h2 { margin-top: 10px; color: #e9eff8; font: 600 20px var(--display); letter-spacing: -.5px; }
@@ -397,7 +435,7 @@ input[type="range"]::-moz-range-thumb { width: 9px; height: 9px; border: 2px sol
 }
 @media (max-width: 960px) {
   .app-shell { padding: 0 18px; }
-  .workspace, .analytics-grid { grid-template-columns: 1fr; }
+  .workspace, .analytics-grid, .analytics-grid.three-col { grid-template-columns: 1fr; }
   .viewer-card { min-height: 520px; }
   .inspector { min-height: 0; }
   .drag-hint { display: none; }

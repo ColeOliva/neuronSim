@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   Activity,
   AudioLines,
   BookOpen,
   CircleHelp,
   Eye,
+  FlaskConical,
   Focus,
   Layers,
   MousePointer2,
@@ -14,33 +15,40 @@ import {
   Scan,
   Sigma,
   Sparkles,
+  SunMedium,
   Zap,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import { neuronParts, type PartId } from "./anatomy";
 import { AnatomyDiagram, StructureDetailDiagram } from "./components/AnatomySchematics";
+import { BayesDensityChart } from "./components/ClusterCharts";
 import {
-  BayesDensityChart,
-  MembraneAndLfpTrace,
-  SpikeRasterChart,
-} from "./components/ClusterCharts";
+  clearLiveHistory,
+  LiveOscilloscopeCanvas,
+  LivePsdCanvas,
+  LiveRasterCanvas,
+  pushLiveHistory,
+  type LiveHistoryBuffers,
+} from "./components/LiveCharts";
 import PatchLab from "./components/PatchLab";
+import type { WorkerCommand, WorkerMessage } from "./simulation/clusterWorker";
 import {
-  DEFAULT_CLUSTER_OPTIONS,
-  simulateNeuronCluster,
-  type ClusterOptions,
-  type ClusterTopology,
-} from "./simulation/neuronCluster";
-import ClusterScene, { type FieldOverlayMode } from "./viewer/ClusterScene";
+  DEFAULT_LIVE_PARAMS,
+  type LiveFrameSnapshot,
+  type LiveSimParams,
+  type LiveTopology,
+  type LiveTopologySnapshot,
+} from "./simulation/liveEngine";
+import MassiveClusterScene, { type FieldOverlayMode } from "./viewer/MassiveClusterScene";
 
 type ViewMode = "cluster" | "focus" | "schematic";
-type InspectorTab = "anatomy" | "bayes" | "cell";
+type InspectorTab = "anatomy" | "bayes" | "lab" | "cell";
 
-const TOPOLOGY_LABELS: Record<ClusterTopology, string> = {
-  column: "Cortical Column",
-  ring: "Recurrent Ring",
-  feedforward: "Feedforward Chain",
+const TOPOLOGY_LABELS: Record<LiveTopology, string> = {
+  slab: "Cortical Slab",
+  columns: "Dual Columns",
+  ring: "Traveling Ring",
   "ei-balance": "E/I Balance",
 };
 
@@ -49,15 +57,16 @@ function fmt(v: number, d = 1) {
 }
 
 export default function App() {
-  const [options, setOptions] = useState<ClusterOptions>(DEFAULT_CLUSTER_OPTIONS);
+  const [params, setParams] = useState<LiveSimParams>(DEFAULT_LIVE_PARAMS);
+  const [topology, setTopology] = useState<LiveTopologySnapshot | null>(null);
+  const [hud, setHud] = useState<LiveFrameSnapshot | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>("cluster");
   const [fieldOverlay, setFieldOverlay] = useState<FieldOverlayMode>("posterior");
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("anatomy");
   const [selectedNeuron, setSelectedNeuron] = useState(0);
   const [selectedPart, setSelectedPart] = useState<PartId>("soma");
   const [cutaway, setCutaway] = useState(false);
-  const [frame, setFrame] = useState(0);
-  const [playing, setPlaying] = useState(true);
+  const [paused, setPaused] = useState(false);
   const [speed, setSpeed] = useState<0.5 | 1 | 2>(1);
   const [showAbout, setShowAbout] = useState(false);
   const [cameraCmd, setCameraCmd] = useState<
@@ -66,58 +75,66 @@ export default function App() {
     | { type: "focusPart"; part: PartId; seq: number }
     | null
   >(null);
+
+  const workerRef = useRef<Worker | null>(null);
+  const frameRef = useRef<LiveFrameSnapshot | null>(null);
+  const topologyRef = useRef<LiveTopologySnapshot | null>(null);
+  const historyRef = useRef<LiveHistoryBuffers>({
+    spikes: [],
+    times: [],
+    heroVm: [],
+    lfpMean: [],
+    lfpStd: [],
+  });
+  const lastHudUpdateRef = useRef(0);
   const seqRef = useRef(0);
   const closeAboutRef = useRef<HTMLButtonElement>(null);
 
-  const result = useMemo(() => simulateNeuronCluster(options), [options]);
+  const post = useCallback((cmd: WorkerCommand) => {
+    workerRef.current?.postMessage(cmd);
+  }, []);
 
-  // Clamp selected neuron if neuron count shrinks
-  const safeSelectedNeuron = Math.min(selectedNeuron, result.neurons.length - 1);
-  const safeFrame = Math.min(frame, result.samples.length - 1);
-  const sample = result.samples[safeFrame] ?? result.samples[0];
-  const neuronMeta = result.neurons[safeSelectedNeuron] ?? result.neurons[0];
-  const partMeta = neuronParts.find((p) => p.id === selectedPart) ?? neuronParts[1];
-  const probe = sample.field.probes[safeSelectedNeuron] ?? sample.field.probes[0];
-
-  const neuronV = sample.voltages[safeSelectedNeuron]?.[0] ?? -65;
-  const activeSpikesNow = useMemo(() => {
-    let count = 0;
-    for (let i = 0; i < result.neurons.length; i += 1) {
-      if ((sample.voltages[i]?.[0] ?? -65) > -20) count += 1;
-    }
-    return count;
-  }, [result.neurons.length, sample.voltages]);
-
-  const incomingSynapses = useMemo(
-    () => result.synapses.filter((s) => s.target === safeSelectedNeuron),
-    [result.synapses, safeSelectedNeuron],
-  );
-  const outgoingSynapses = useMemo(
-    () => result.synapses.filter((s) => s.source === safeSelectedNeuron),
-    [result.synapses, safeSelectedNeuron],
-  );
-
-  // Smooth playback loop looping continuously across the 70 ms cluster simulation
+  // Boot off-thread Web Worker immediately (ZERO buffering on load!)
   useEffect(() => {
-    if (!playing) return;
-    const stepPerTick = speed === 2 ? 2 : 1;
-    const intervalMs = speed === 0.5 ? 64 : 32;
-    const timer = window.setInterval(() => {
-      setFrame((prev) => {
-        const next = prev + stepPerTick;
-        return next >= result.samples.length ? 0 : next;
-      });
-    }, intervalMs);
-    return () => window.clearInterval(timer);
-  }, [playing, speed, result.samples.length]);
+    const worker = new Worker(new URL("./simulation/clusterWorker.ts", import.meta.url), {
+      type: "module",
+    });
+    workerRef.current = worker;
+
+    worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
+      const msg = event.data;
+      if (msg.type === "topology") {
+        topologyRef.current = msg.topology;
+        clearLiveHistory(historyRef.current);
+        setTopology(msg.topology);
+        setSelectedNeuron((curr) => Math.min(curr, msg.topology.neurons.length - 1));
+      } else if (msg.type === "frame") {
+        frameRef.current = msg.frame;
+        if (topologyRef.current) {
+          pushLiveHistory(historyRef.current, msg.frame, topologyRef.current);
+        }
+        // Throttle React DOM HUD updates to ~8 Hz while 3D WebGL + canvases run at 60 FPS!
+        const now = performance.now();
+        if (now - lastHudUpdateRef.current >= 120) {
+          lastHudUpdateRef.current = now;
+          setHud(msg.frame);
+        }
+      }
+    };
+
+    worker.postMessage({ type: "init", params: DEFAULT_LIVE_PARAMS } satisfies WorkerCommand);
+
+    return () => {
+      worker.terminate();
+      workerRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!showAbout) return;
     const prevFocus = document.activeElement as HTMLElement | null;
     closeAboutRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setShowAbout(false);
-    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setShowAbout(false); };
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("keydown", onKey);
@@ -125,15 +142,22 @@ export default function App() {
     };
   }, [showAbout]);
 
-  const sendZoom = useCallback((amount: number) => {
-    seqRef.current += 1;
-    setCameraCmd({ type: "zoom", amount, seq: seqRef.current });
-  }, []);
+  const updateParam = <K extends keyof LiveSimParams>(key: K, value: LiveSimParams[K]) => {
+    setParams((prev) => {
+      const next = { ...prev, [key]: value };
+      if (key === "neuronCount" || key === "topology" || key === "seed") {
+        post({ type: "rebuild", params: next });
+      } else {
+        post({ type: "setParams", params: { [key]: value } });
+      }
+      return next;
+    });
+  };
 
-  const sendReset = useCallback(() => {
-    seqRef.current += 1;
-    setCameraCmd({ type: "reset", seq: seqRef.current });
-  }, []);
+  const handleSelectNeuron = useCallback((id: number) => {
+    setSelectedNeuron(id);
+    post({ type: "setHero", neuronId: id });
+  }, [post]);
 
   const handleSelectPart = useCallback((part: PartId) => {
     setSelectedPart(part);
@@ -148,26 +172,40 @@ export default function App() {
     setCameraCmd({ type: "focusPart", part, seq: seqRef.current });
   }, []);
 
-  const handleSelectNeuron = useCallback((id: number) => {
-    setSelectedNeuron(id);
-  }, []);
-
-  const updateOption = <K extends keyof ClusterOptions>(key: K, value: ClusterOptions[K]) => {
-    setOptions((prev) => ({ ...prev, [key]: value }));
-    if (key === "neuronCount" || key === "topology" || key === "seed" || key === "stimulusNeuron") {
-      setFrame(0);
-    }
+  const togglePause = () => {
+    setPaused((p) => {
+      const next = !p;
+      post({ type: "setPaused", paused: next });
+      return next;
+    });
   };
 
-  const stimulateSelected = () => {
-    setOptions((prev) => ({
-      ...prev,
-      stimulusNeuron: safeSelectedNeuron,
-      stimulusCurrent: Math.max(26, prev.stimulusCurrent),
-    }));
-    setFrame(0);
-    setPlaying(true);
+  const changeSpeed = (nextSpeed: 0.5 | 1 | 2) => {
+    setSpeed(nextSpeed);
+    post({ type: "setSpeed", speed: nextSpeed });
   };
+
+  const sendZoom = (amount: number) => {
+    seqRef.current += 1;
+    setCameraCmd({ type: "zoom", amount, seq: seqRef.current });
+  };
+
+  const sendReset = () => {
+    seqRef.current += 1;
+    setCameraCmd({ type: "reset", seq: seqRef.current });
+  };
+
+  const zapSelected = () => {
+    post({ type: "zap", neuronId: selectedNeuron, current: 32, durationMs: 14 });
+  };
+
+  const fireOpto = (mode: "chr2" | "nphr") => {
+    post({ type: "opto", mode, x: params.probeX, z: params.probeZ, radius: 13, durationMs: 160 });
+  };
+
+  const neuronMeta = topology?.neurons[selectedNeuron] ?? topology?.neurons[0];
+  const partMeta = neuronParts.find((p) => p.id === selectedPart) ?? neuronParts[1];
+  const probe = hud?.probe;
 
   return (
     <main className="app-shell">
@@ -176,11 +214,12 @@ export default function App() {
           <span className="brand-mark"><Activity size={16} strokeWidth={2.2} /></span>
           <span>neuron<span className="brand-light">sim</span></span>
           <span className="brand-divider" />
-          <span className="brand-edition">BIOPHYSICAL CLUSTER LAB</span>
+          <span className="brand-edition">LIVE CORTICAL LAB · WEB WORKER</span>
         </a>
         <div className="topbar-right">
           <span className="prototype-status">
-            <span /> {result.neurons.length} NEURONS · {result.synapses.length} SYNAPSES
+            <span />
+            {topology ? `${topology.neurons.length} NEURONS · ${topology.synapseCount.toLocaleString()} SYNAPSES` : "INITIALIZING…"}
           </span>
           <button
             className="icon-button help-button"
@@ -194,73 +233,65 @@ export default function App() {
       </header>
 
       <section className="intro">
-        <div className="eyebrow"><span className="eyebrow-line" /> MULTI-COMPARTMENT HODGKIN–HUXLEY &amp; BAYESIAN LFP</div>
+        <div className="eyebrow"><span className="eyebrow-line" /> REAL-TIME HYBRID LOD · ZERO-BUFFER STREAMING</div>
         <div className="intro-row">
           <div>
-            <h1>Interactive neural clusters, down to the organelle.</h1>
+            <h1>Large-scale neural slabs, down to the organelle.</h1>
             <p>
-              Simulate {result.neurons.length} coupled excitatory &amp; inhibitory neurons with real-time dipole potentials,
-              conjugate Bayesian field estimation, and seamless macro-to-micro 3D zooming.
+              Stream up to 512 coupled E/I neurons off-thread with STDP plasticity, virtual optogenetics, pharmacology,
+              Bayesian LFP inference, and instant zoom into a live 24-compartment Hodgkin–Huxley neuron.
             </p>
           </div>
           <div className="kpi-strip">
-            <div className="kpi-pill"><span>RATE</span><strong>{fmt(result.meanFiringRateHz, 1)} <small>Hz</small></strong></div>
-            <div className="kpi-pill"><span>SYNC</span><strong>{fmt(result.synchronyIndex * 100, 0)}<small>%</small></strong></div>
-            <div className="kpi-pill"><span>PEAK LFP</span><strong>{fmt(result.peakLfpUv, 1)} <small>µV</small></strong></div>
-            <div className="kpi-pill"><span>ENTROPY</span><strong>{fmt(sample.field.entropyBits, 2)} <small>bits</small></strong></div>
+            <div className="kpi-pill"><span>RATE</span><strong>{fmt(hud?.meanFiringRateHz ?? 0, 1)} <small>Hz</small></strong></div>
+            <div className="kpi-pill"><span>SYNC</span><strong>{fmt((hud?.synchronyIndex ?? 0) * 100, 0)}<small>%</small></strong></div>
+            <div className="kpi-pill"><span>STDP Δw</span><strong>{fmt((hud?.meanWeightRatio ?? 1) * 100, 0)}<small>%</small></strong></div>
+            <div className="kpi-pill"><span>ENTROPY</span><strong>{fmt(hud?.entropyBits ?? 0, 1)} <small>bits</small></strong></div>
           </div>
         </div>
       </section>
 
-      {/* Cluster & Topology Controls Bar */}
+      {/* Top Topology, Scale & Field Ribbon */}
       <section className="control-ribbon" aria-label="Cluster simulation controls">
         <div className="ribbon-group">
           <span className="ribbon-label">TOPOLOGY</span>
           <div className="segmented-control">
-            {(Object.keys(TOPOLOGY_LABELS) as ClusterTopology[]).map((t) => (
-              <button
-                key={t}
-                className={options.topology === t ? "active" : ""}
-                onClick={() => updateOption("topology", t)}
-              >
+            {(Object.keys(TOPOLOGY_LABELS) as LiveTopology[]).map((t) => (
+              <button key={t} className={params.topology === t ? "active" : ""} onClick={() => updateParam("topology", t)}>
                 {TOPOLOGY_LABELS[t]}
               </button>
             ))}
           </div>
         </div>
         <div className="ribbon-group">
-          <span className="ribbon-label">CELLS</span>
+          <span className="ribbon-label">SCALE</span>
           <div className="segmented-control compact">
-            {[10, 12, 16].map((cnt) => (
-              <button
-                key={cnt}
-                className={options.neuronCount === cnt ? "active" : ""}
-                onClick={() => {
-                  updateOption("neuronCount", cnt);
-                  if (selectedNeuron >= cnt) setSelectedNeuron(0);
-                }}
-              >
+            {[64, 128, 256, 512].map((cnt) => (
+              <button key={cnt} className={params.neuronCount === cnt ? "active" : ""} onClick={() => updateParam("neuronCount", cnt)}>
                 {cnt}
               </button>
             ))}
           </div>
         </div>
         <div className="ribbon-group">
-          <span className="ribbon-label">LFP FIELD</span>
+          <span className="ribbon-label">LFP</span>
           <div className="segmented-control compact">
             {(["posterior", "uncertainty", "off"] as FieldOverlayMode[]).map((mode) => (
-              <button
-                key={mode}
-                className={fieldOverlay === mode ? "active" : ""}
-                onClick={() => setFieldOverlay(mode)}
-              >
+              <button key={mode} className={fieldOverlay === mode ? "active" : ""} onClick={() => setFieldOverlay(mode)}>
                 {mode === "posterior" ? "μ POST" : mode === "uncertainty" ? "σ UNCERT" : "OFF"}
               </button>
             ))}
           </div>
         </div>
-        <button className="run-button ribbon-cta" onClick={() => updateOption("seed", options.seed + 1)}>
-          <RotateCcw size={13} /> NEW SEED ({options.seed})
+        <button
+          className={`chip-toggle ${params.stdpEnabled ? "active" : ""}`}
+          onClick={() => updateParam("stdpEnabled", !params.stdpEnabled)}
+          title="Toggle live Spike-Timing-Dependent Plasticity"
+        >
+          STDP {params.stdpEnabled ? "ON" : "OFF"}
+        </button>
+        <button className="run-button ribbon-cta" onClick={() => updateParam("seed", params.seed + 1)}>
+          <RotateCcw size={13} /> RESEED ({params.seed})
         </button>
       </section>
 
@@ -268,31 +299,25 @@ export default function App() {
         <div className={`viewer-card ${viewMode === "schematic" ? "diagram-mode" : ""}`}>
           <div className="viewer-topline">
             <div className="scene-index">
-              <span>{viewMode === "focus" ? neuronMeta.label : "CLUSTER"}</span>
+              <span>{viewMode === "focus" && neuronMeta ? neuronMeta.label : "LIVE SLAB"}</span>
               {" / "}
-              {viewMode === "focus"
+              {viewMode === "focus" && neuronMeta
                 ? `${neuronMeta.cellType === "pyramidal" ? "PYRAMIDAL (E)" : "INTERNEURON (I)"} · ${partMeta.shortName.toUpperCase()}`
-                : `${result.neurons.length} CELLS · ${result.compartments} COMP/AXON`}
+                : `${topology?.neurons.length ?? params.neuronCount} CELLS · ${topology?.renderEdgeCount ?? 0} SHOWN EDGES`}
             </div>
             <div className="viewer-topline-actions">
               <button
                 className={`chip-toggle ${cutaway ? "active" : ""}`}
                 onClick={() => setCutaway((c) => !c)}
-                title="Toggle translucent soma membrane to inspect internal organelles"
                 aria-pressed={cutaway}
+                title="Make soma membrane translucent to inspect internal organelles"
               >
                 <Eye size={13} /> CUTAWAY
               </button>
               <div className="view-switch" aria-label="View mode">
-                <button className={viewMode === "cluster" ? "active" : ""} onClick={() => setViewMode("cluster")} aria-pressed={viewMode === "cluster"}>
-                  <Layers size={13} /> CLUSTER
-                </button>
-                <button className={viewMode === "focus" ? "active" : ""} onClick={() => setViewMode("focus")} aria-pressed={viewMode === "focus"}>
-                  <Scan size={13} /> FOCUS
-                </button>
-                <button className={viewMode === "schematic" ? "active" : ""} onClick={() => setViewMode("schematic")} aria-pressed={viewMode === "schematic"}>
-                  <BookOpen size={13} /> 2D
-                </button>
+                <button className={viewMode === "cluster" ? "active" : ""} onClick={() => setViewMode("cluster")}><Layers size={13} /> SLAB</button>
+                <button className={viewMode === "focus" ? "active" : ""} onClick={() => setViewMode("focus")}><Scan size={13} /> FOCUS</button>
+                <button className={viewMode === "schematic" ? "active" : ""} onClick={() => setViewMode("schematic")}><BookOpen size={13} /> 2D</button>
               </div>
             </div>
           </div>
@@ -303,14 +328,16 @@ export default function App() {
             <div className="stage-vignette" />
 
             <div className="scene-render">
-              <ClusterScene
-                result={result}
-                frame={safeFrame}
-                selectedNeuron={safeSelectedNeuron}
+              <MassiveClusterScene
+                topology={topology}
+                frameRef={frameRef}
+                selectedNeuron={selectedNeuron}
                 selectedPart={selectedPart}
                 viewMode={viewMode}
                 fieldOverlay={fieldOverlay}
                 cutaway={cutaway}
+                probeX={params.probeX}
+                probeZ={params.probeZ}
                 cameraCommand={cameraCmd}
                 onSelectNeuron={handleSelectNeuron}
                 onSelectPart={(part) => {
@@ -325,23 +352,26 @@ export default function App() {
               <span>{partMeta.name.toUpperCase()} · {partMeta.scaleLabel}</span>
             </div>
 
-            {/* Live HUD telemetry */}
             <div className="hud-top-left">
-              <span className="hud-chip"><i>t</i> = {fmt(sample.time, 2)} ms</span>
-              <span className="hud-chip">{activeSpikesNow} ACTIVE</span>
-              <span className="hud-chip hud-bayes">
-                Φ({neuronMeta.label}) = {fmt(probe.posteriorMean, 1)} ± {fmt(probe.posteriorStd, 1)} µV
-              </span>
+              <span className="hud-chip"><i>t</i> = {fmt(hud?.timeMs ?? 0, 0)} ms</span>
+              <span className="hud-chip">{hud?.activeSpikeCount ?? 0} SPIKING</span>
+              {probe && (
+                <span className="hud-chip hud-bayes">
+                  PROBE Φ = {fmt(probe.posteriorMean, 1)} ± {fmt(probe.posteriorStd, 1)} µV
+                </span>
+              )}
+              {params.ttxBlock > 0.05 && <span className="hud-chip hud-drug">TTX {Math.round(params.ttxBlock * 100)}%</span>}
+              {params.bicucullineBlock > 0.05 && <span className="hud-chip hud-drug">BIC {Math.round(params.bicucullineBlock * 100)}%</span>}
             </div>
 
             <div className="scene-tools">
-              <button className="icon-button" onClick={() => sendZoom(1)} aria-label="Zoom in" title="Zoom in (or scroll)"><ZoomIn size={15} /></button>
-              <button className="icon-button" onClick={() => sendZoom(-1)} aria-label="Zoom out" title="Zoom out (or scroll)"><ZoomOut size={15} /></button>
+              <button className="icon-button" onClick={() => sendZoom(1)} aria-label="Zoom in"><ZoomIn size={15} /></button>
+              <button className="icon-button" onClick={() => sendZoom(-1)} aria-label="Zoom out"><ZoomOut size={15} /></button>
               <span className="tool-separator" />
-              <button className="icon-button" onClick={sendReset} aria-label="Reset camera" title="Reset camera"><RotateCcw size={14} /></button>
+              <button className="icon-button" onClick={sendReset} aria-label="Reset camera"><RotateCcw size={14} /></button>
             </div>
 
-            {fieldOverlay !== "off" && viewMode !== "schematic" && (
+            {fieldOverlay !== "off" && viewMode === "cluster" && (
               <div className="lfp-legend">
                 <span>{fieldOverlay === "posterior" ? "−Φ SINK" : "LOW σ"}</span>
                 <i className={fieldOverlay === "posterior" ? "bar-diverging" : "bar-uncert"} />
@@ -349,84 +379,68 @@ export default function App() {
               </div>
             )}
 
-            <div className="drag-hint"><MousePointer2 size={12} /> CLICK CELL · DRAG ORBIT · SCROLL DEEP-ZOOM</div>
+            <div className="drag-hint"><MousePointer2 size={12} /> CLICK ANY CELL · DRAG ORBIT · SCROLL DEEP-ZOOM</div>
             <div className="scene-caption" style={{ "--caption-color": partMeta.color } as CSSProperties}>
               <span className="caption-dot" />
-              {viewMode === "focus" ? `${partMeta.name} (${partMeta.scaleLabel})` : `${neuronMeta.label} selected · ${fmt(neuronV, 1)} mV · P(spike) = ${fmt(sample.field.spikeProbabilities[safeSelectedNeuron] * 100, 0)}%`}
+              {viewMode === "focus"
+                ? `${partMeta.name} (${partMeta.scaleLabel})`
+                : `${neuronMeta?.label ?? "E1"} selected · Hero HH Vₘ = ${fmt(hud?.heroAxonVoltages[0] ?? -65, 1)} mV`}
             </div>
           </div>
 
-          {/* Synchronized Playback & Timeline Bar */}
-          <div className="playback-bar">
-            <button className="play-button" onClick={() => setPlaying((p) => !p)} aria-label={playing ? "Pause" : "Play"}>
-              {playing ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
-              {playing ? "PAUSE" : "PLAY"}
+          {/* Live Perturbation & Playback Bar */}
+          <div className="playback-bar live-bar">
+            <button className="play-button" onClick={togglePause}>
+              {paused ? <Play size={14} fill="currentColor" /> : <Pause size={14} fill="currentColor" />}
+              {paused ? "RESUME" : "PAUSE"}
             </button>
             <div className="speed-switch">
               {([0.5, 1, 2] as const).map((s) => (
-                <button key={s} className={speed === s ? "active" : ""} onClick={() => setSpeed(s)}>{s}×</button>
+                <button key={s} className={speed === s ? "active" : ""} onClick={() => changeSpeed(s)}>{s}×</button>
               ))}
             </div>
-            <label className="timeline-control">
-              <span className="sr-only">Simulation timeline</span>
-              <input
-                type="range"
-                min={0}
-                max={result.samples.length - 1}
-                value={safeFrame}
-                onChange={(e) => {
-                  setPlaying(false);
-                  setFrame(Number(e.currentTarget.value));
-                }}
-                style={{ "--range-progress": `${(safeFrame / Math.max(1, result.samples.length - 1)) * 100}%` } as CSSProperties}
-              />
-              <span>{fmt(sample.time, 1)} <small>/ {result.duration} ms</small></span>
-            </label>
-            <button className="stim-button" onClick={stimulateSelected} title={`Deliver depolarizing pulse to ${neuronMeta.label}`}>
-              <Zap size={13} /> ZAP {neuronMeta.label}
+            <div className="live-actions-spacer" />
+            <button className="opto-button chr2" onClick={() => fireOpto("chr2")} title="Shine blue ChR2 optogenetic laser at probe">
+              <SunMedium size={13} /> ChR2 LASER
+            </button>
+            <button className="opto-button nphr" onClick={() => fireOpto("nphr")} title="Shine amber NpHR silencing laser at probe">
+              <SunMedium size={13} /> NpHR SILENCE
+            </button>
+            <button className="stim-button" onClick={zapSelected}>
+              <Zap size={13} /> ZAP {neuronMeta?.label ?? "CELL"}
             </button>
           </div>
         </div>
 
-        {/* Right Context Inspector: Anatomy | Bayes | Cell */}
+        {/* Right Tabbed Inspector: Anatomy | Bayes | Lab | Cell */}
         <aside className="inspector">
-          <div className="inspector-tabs" role="tablist" aria-label="Inspector sections">
-            <button role="tab" aria-selected={inspectorTab === "anatomy"} className={inspectorTab === "anatomy" ? "active" : ""} onClick={() => setInspectorTab("anatomy")}>
-              <Focus size={13} /> ANATOMY
-            </button>
-            <button role="tab" aria-selected={inspectorTab === "bayes"} className={inspectorTab === "bayes" ? "active" : ""} onClick={() => setInspectorTab("bayes")}>
-              <Sparkles size={13} /> BAYES
-            </button>
-            <button role="tab" aria-selected={inspectorTab === "cell"} className={inspectorTab === "cell" ? "active" : ""} onClick={() => setInspectorTab("cell")}>
-              <Sigma size={13} /> CELL {neuronMeta.label}
-            </button>
+          <div className="inspector-tabs four-tabs" role="tablist">
+            <button className={inspectorTab === "anatomy" ? "active" : ""} onClick={() => setInspectorTab("anatomy")}><Focus size={12} /> PARTS</button>
+            <button className={inspectorTab === "bayes" ? "active" : ""} onClick={() => setInspectorTab("bayes")}><Sparkles size={12} /> BAYES</button>
+            <button className={inspectorTab === "lab" ? "active" : ""} onClick={() => setInspectorTab("lab")}><FlaskConical size={12} /> LAB</button>
+            <button className={inspectorTab === "cell" ? "active" : ""} onClick={() => setInspectorTab("cell")}><Sigma size={12} /> {neuronMeta?.label ?? "CELL"}</button>
           </div>
 
           {inspectorTab === "anatomy" && (
             <div className="inspector-body">
               <div className="inspector-heading-compact">
-                <span className="eyebrow-small">CLICK TO ZOOM INTO STRUCTURE</span>
+                <span className="eyebrow-small">CLICK TO FLY INTO HERO NEURON</span>
                 <span className="count-chip">08 PARTS</span>
               </div>
-              <div className="part-list" role="list">
+              <div className="part-list">
                 {neuronParts.map((part, idx) => (
                   <button
                     key={part.id}
                     className={`part-row ${selectedPart === part.id ? "selected" : ""}`}
                     onClick={() => handleSelectPart(part.id)}
-                    aria-pressed={selectedPart === part.id}
                   >
                     <span className="part-index">0{idx + 1}</span>
                     <span className="part-swatch" style={{ "--part-color": part.color } as CSSProperties} />
-                    <span className="part-label">
-                      {part.shortName}
-                      <small>{part.role}</small>
-                    </span>
+                    <span className="part-label">{part.shortName}<small>{part.role}</small></span>
                     <span className="part-chevron">↗</span>
                   </button>
                 ))}
               </div>
-
               <div className="detail-card">
                 <div className="detail-topline">
                   <span className="detail-category"><span style={{ backgroundColor: partMeta.color }} /> {partMeta.scaleLabel}</span>
@@ -438,13 +452,12 @@ export default function App() {
             </div>
           )}
 
-          {inspectorTab === "bayes" && (
+          {inspectorTab === "bayes" && probe && (
             <div className="inspector-body">
               <div className="inspector-heading-compact">
-                <span className="eyebrow-small">CONJUGATE NORMAL–NORMAL · {neuronMeta.label}</span>
-                <span className="count-chip">LFP (µV)</span>
+                <span className="eyebrow-small">PROBE POSTERIOR · NORMAL–NORMAL</span>
+                <span className="count-chip">32×32</span>
               </div>
-
               <BayesDensityChart probe={probe} />
               <div className="bayes-legend">
                 <span><i className="leg-prior" /> Prior</span>
@@ -452,101 +465,107 @@ export default function App() {
                 <span><i className="leg-post" /> Posterior</span>
                 <span><i className="leg-true" /> True Φ</span>
               </div>
-
               <div className="bayes-metrics-grid">
                 <div><span>POSTERIOR μ</span><strong>{fmt(probe.posteriorMean, 2)} µV</strong></div>
                 <div><span>POSTERIOR σ</span><strong>±{fmt(probe.posteriorStd, 2)} µV</strong></div>
                 <div><span>95% CI</span><strong>[{fmt(probe.posteriorMean - 1.96 * probe.posteriorStd, 1)}, {fmt(probe.posteriorMean + 1.96 * probe.posteriorStd, 1)}]</strong></div>
                 <div><span>LOG₁₀ BF₁₀</span><strong>{fmt(probe.log10BayesFactor, 2)}</strong></div>
-                <div><span>P(SPIKE | Φ)</span><strong>{fmt(sample.field.spikeProbabilities[safeSelectedNeuron] * 100, 1)}%</strong></div>
-                <div><span>E[# ACTIVE]</span><strong>{fmt(sample.field.expectedActiveNeurons, 2)} / {result.neurons.length}</strong></div>
+                <div><span>E[# ACTIVE]</span><strong>{fmt(hud?.expectedActive ?? 0, 1)} / {params.neuronCount}</strong></div>
+                <div><span>ENTROPY</span><strong>{fmt(hud?.entropyBits ?? 0, 1)} bits</strong></div>
               </div>
-
               <div className="bayes-sliders">
                 <label className="slider-control">
-                  <span>Prior uncertainty σ₀ <b>{options.priorUncertainty} <small>µV</small></b></span>
-                  <input type="range" min={4} max={40} step={2} value={options.priorUncertainty} onChange={(e) => updateOption("priorUncertainty", Number(e.currentTarget.value))} style={{ "--range-progress": `${((options.priorUncertainty - 4) / 36) * 100}%` } as CSSProperties} />
+                  <span>Prior uncertainty σ₀ <b>{params.priorUncertainty} <small>µV</small></b></span>
+                  <input type="range" min={4} max={40} step={2} value={params.priorUncertainty} onChange={(e) => updateParam("priorUncertainty", Number(e.currentTarget.value))} style={{ "--range-progress": `${((params.priorUncertainty - 4) / 36) * 100}%` } as CSSProperties} />
                 </label>
                 <label className="slider-control">
-                  <span>Observation noise σ<sub>obs</sub> <b>{options.observationNoise} <small>µV</small></b></span>
-                  <input type="range" min={3} max={35} step={1} value={options.observationNoise} onChange={(e) => updateOption("observationNoise", Number(e.currentTarget.value))} style={{ "--range-progress": `${((options.observationNoise - 3) / 32) * 100}%` } as CSSProperties} />
+                  <span>Observation noise σ<sub>obs</sub> <b>{params.observationNoise} <small>µV</small></b></span>
+                  <input type="range" min={3} max={35} step={1} value={params.observationNoise} onChange={(e) => updateParam("observationNoise", Number(e.currentTarget.value))} style={{ "--range-progress": `${((params.observationNoise - 3) / 32) * 100}%` } as CSSProperties} />
                 </label>
                 <label className="slider-control">
-                  <span>Ephaptic feedback <b>{fmt(options.ephapticCoupling, 2)}×</b></span>
-                  <input type="range" min={0} max={1.5} step={0.05} value={options.ephapticCoupling} onChange={(e) => updateOption("ephapticCoupling", Number(e.currentTarget.value))} style={{ "--range-progress": `${(options.ephapticCoupling / 1.5) * 100}%` } as CSSProperties} />
-                </label>
-                <label className="slider-control">
-                  <span>Synaptic gain <b>{fmt(options.synapticGain, 2)}×</b></span>
-                  <input type="range" min={0.2} max={2.2} step={0.05} value={options.synapticGain} onChange={(e) => updateOption("synapticGain", Number(e.currentTarget.value))} style={{ "--range-progress": `${((options.synapticGain - 0.2) / 2.0) * 100}%` } as CSSProperties} />
-                </label>
-                <label className="slider-control">
-                  <span>Vesicle release p<sub>rel</sub> <b>{fmt(options.releaseProbability * 100, 0)}%</b></span>
-                  <input type="range" min={0.2} max={1} step={0.02} value={options.releaseProbability} onChange={(e) => updateOption("releaseProbability", Number(e.currentTarget.value))} style={{ "--range-progress": `${((options.releaseProbability - 0.2) / 0.8) * 100}%` } as CSSProperties} />
+                  <span>Ephaptic feedback <b>{fmt(params.ephapticCoupling, 2)}×</b></span>
+                  <input type="range" min={0} max={1.5} step={0.05} value={params.ephapticCoupling} onChange={(e) => updateParam("ephapticCoupling", Number(e.currentTarget.value))} style={{ "--range-progress": `${(params.ephapticCoupling / 1.5) * 100}%` } as CSSProperties} />
                 </label>
               </div>
             </div>
           )}
 
-          {inspectorTab === "cell" && (
+          {inspectorTab === "lab" && (
             <div className="inspector-body">
               <div className="inspector-heading-compact">
-                <span className="eyebrow-small">{neuronMeta.cellType === "pyramidal" ? "EXCITATORY PYRAMIDAL" : "INHIBITORY INTERNEURON"}</span>
-                <span className="count-chip">{neuronMeta.label}</span>
+                <span className="eyebrow-small">PHARMACOLOGY, OPTO &amp; PROBE</span>
+                <span className="count-chip">LIVE</span>
               </div>
-
-              <div className="bayes-metrics-grid">
-                <div><span>SOMA V<sub>m</sub></span><strong>{fmt(neuronV, 1)} mV</strong></div>
-                <div><span>LAYER</span><strong>L{neuronMeta.layer + 1}</strong></div>
-                <div><span>g<sub>Na</sub> / g<sub>K</sub></span><strong>{neuronMeta.gNa}/{neuronMeta.gK}</strong></div>
-                <div><span>m / h / n</span><strong>{fmt(sample.somaM[safeSelectedNeuron], 2)}/{fmt(sample.somaH[safeSelectedNeuron], 2)}/{fmt(sample.somaN[safeSelectedNeuron], 2)}</strong></div>
-                <div><span>I<sub>Na</sub></span><strong>{fmt(sample.somaINa[safeSelectedNeuron], 1)} µA</strong></div>
-                <div><span>I<sub>K</sub></span><strong>{fmt(sample.somaIK[safeSelectedNeuron], 1)} µA</strong></div>
-                <div><span>I<sub>syn</sub></span><strong>{fmt(sample.somaISyn[safeSelectedNeuron], 2)} µA</strong></div>
-                <div><span>I<sub>eph</sub></span><strong>{fmt(sample.somaIEphaptic[safeSelectedNeuron], 3)} µA</strong></div>
+              <div className="bayes-sliders">
+                <label className="slider-control">
+                  <span>TTX (Na⁺ block) <b>{Math.round(params.ttxBlock * 100)}%</b></span>
+                  <input type="range" min={0} max={1} step={0.02} value={params.ttxBlock} onChange={(e) => updateParam("ttxBlock", Number(e.currentTarget.value))} style={{ "--range-progress": `${params.ttxBlock * 100}%` } as CSSProperties} />
+                </label>
+                <label className="slider-control">
+                  <span>Bicuculline (GABA<sub>A</sub> block) <b>{Math.round(params.bicucullineBlock * 100)}%</b></span>
+                  <input type="range" min={0} max={1} step={0.02} value={params.bicucullineBlock} onChange={(e) => updateParam("bicucullineBlock", Number(e.currentTarget.value))} style={{ "--range-progress": `${params.bicucullineBlock * 100}%` } as CSSProperties} />
+                </label>
+                <label className="slider-control">
+                  <span>Thalamic drive I<sub>bg</sub> <b>{fmt(params.backgroundDrive, 1)}</b></span>
+                  <input type="range" min={0} max={11} step={0.2} value={params.backgroundDrive} onChange={(e) => updateParam("backgroundDrive", Number(e.currentTarget.value))} style={{ "--range-progress": `${(params.backgroundDrive / 11) * 100}%` } as CSSProperties} />
+                </label>
+                <label className="slider-control">
+                  <span>Synaptic gain <b>{fmt(params.synapticGain, 2)}×</b></span>
+                  <input type="range" min={0.1} max={2.5} step={0.05} value={params.synapticGain} onChange={(e) => updateParam("synapticGain", Number(e.currentTarget.value))} style={{ "--range-progress": `${((params.synapticGain - 0.1) / 2.4) * 100}%` } as CSSProperties} />
+                </label>
+                <label className="slider-control">
+                  <span>STDP learning rate <b>{fmt(params.stdpRate, 2)}×</b></span>
+                  <input type="range" min={0} max={2} step={0.05} value={params.stdpRate} onChange={(e) => updateParam("stdpRate", Number(e.currentTarget.value))} style={{ "--range-progress": `${(params.stdpRate / 2) * 100}%` } as CSSProperties} />
+                </label>
+                <label className="slider-control">
+                  <span>Probe / Laser X <b>{params.probeX}</b></span>
+                  <input type="range" min={-24} max={24} step={1} value={params.probeX} onChange={(e) => updateParam("probeX", Number(e.currentTarget.value))} style={{ "--range-progress": `${((params.probeX + 24) / 48) * 100}%` } as CSSProperties} />
+                </label>
+                <label className="slider-control">
+                  <span>Probe / Laser Z <b>{params.probeZ}</b></span>
+                  <input type="range" min={-20} max={20} step={1} value={params.probeZ} onChange={(e) => updateParam("probeZ", Number(e.currentTarget.value))} style={{ "--range-progress": `${((params.probeZ + 20) / 40) * 100}%` } as CSSProperties} />
+                </label>
               </div>
-
-              <label className="slider-control cell-stim-slider">
-                <span>Pulse I<sub>stim</sub> <b>{options.stimulusCurrent} <small>µA/cm²</small></b></span>
-                <input type="range" min={0} max={45} step={1} value={options.stimulusCurrent} onChange={(e) => updateOption("stimulusCurrent", Number(e.currentTarget.value))} style={{ "--range-progress": `${(options.stimulusCurrent / 45) * 100}%` } as CSSProperties} />
-              </label>
-
-              <button className="run-button full-btn" onClick={stimulateSelected}>
-                <Zap size={13} /> STIMULATE {neuronMeta.label} (t = {options.stimulusStart} ms)
+              <button className="run-button full-btn" onClick={() => post({ type: "resetWeights" })}>
+                <RotateCcw size={12} /> RESET STDP WEIGHTS
               </button>
+              <p className="lab-tip">
+                <b>Try this:</b> Raise Bicuculline to 60–80% to trigger epileptiform cortical waves, or fire ChR2 laser while watching the Gamma PSD peak surge!
+              </p>
+            </div>
+          )}
 
+          {inspectorTab === "cell" && neuronMeta && hud && (
+            <div className="inspector-body">
+              <div className="inspector-heading-compact">
+                <span className="eyebrow-small">{neuronMeta.cellType === "pyramidal" ? "EXCITATORY RS" : "INHIBITORY FS"}</span>
+                <span className="count-chip">{neuronMeta.label} · L{neuronMeta.layer + 1}</span>
+              </div>
+              <div className="bayes-metrics-grid">
+                <div><span>HH SOMA V<sub>m</sub></span><strong>{fmt(hud.heroAxonVoltages[0] ?? -65, 1)} mV</strong></div>
+                <div><span>POP V<sub>m</sub></span><strong>{fmt(hud.voltages[selectedNeuron] ?? -65, 1)} mV</strong></div>
+                <div><span>m / h / n</span><strong>{fmt(hud.heroM, 2)}/{fmt(hud.heroH, 2)}/{fmt(hud.heroN, 2)}</strong></div>
+                <div><span>I<sub>Na</sub> / I<sub>K</sub></span><strong>{fmt(hud.heroINa, 0)}/{fmt(hud.heroIK, 0)}</strong></div>
+              </div>
+              <button className="run-button full-btn" onClick={zapSelected}>
+                <Zap size={13} /> ZAP {neuronMeta.label} NOW
+              </button>
               <div className="synapse-list-box">
-                <div className="syn-box-title">INCOMING ({incomingSynapses.length})</div>
+                <div className="syn-box-title">INCOMING ({hud.incomingHero.length}+)</div>
                 <div className="syn-chips">
-                  {incomingSynapses.slice(0, 8).map((s) => {
-                    const active = (sample.synapticConductances[s.id] ?? 0) > 0.03;
-                    return (
-                      <button
-                        key={s.id}
-                        className={`syn-chip ${s.type} ${active ? "active" : ""}`}
-                        onClick={() => setSelectedNeuron(s.source)}
-                      >
-                        {result.neurons[s.source].label} → {s.receptor} ({fmt(sample.synapticConductances[s.id] ?? 0, 2)})
-                      </button>
-                    );
-                  })}
-                  {incomingSynapses.length === 0 && <span className="syn-empty">No incoming synapses</span>}
+                  {hud.incomingHero.map((s) => (
+                    <button key={`in-${s.source}`} className={`syn-chip ${s.isInhib ? "inhibitory" : "excitatory"} active`} onClick={() => handleSelectNeuron(s.source)}>
+                      {topology?.neurons[s.source]?.label ?? s.source} ({fmt(s.weight, 2)})
+                    </button>
+                  ))}
                 </div>
-
-                <div className="syn-box-title">OUTGOING ({outgoingSynapses.length})</div>
+                <div className="syn-box-title">OUTGOING ({hud.outgoingHero.length}+)</div>
                 <div className="syn-chips">
-                  {outgoingSynapses.slice(0, 8).map((s) => {
-                    const active = (sample.synapticConductances[s.id] ?? 0) > 0.03;
-                    return (
-                      <button
-                        key={s.id}
-                        className={`syn-chip ${s.type} ${active ? "active" : ""}`}
-                        onClick={() => setSelectedNeuron(s.target)}
-                      >
-                        → {result.neurons[s.target].label} ({fmt(s.delay, 1)}ms)
-                      </button>
-                    );
-                  })}
-                  {outgoingSynapses.length === 0 && <span className="syn-empty">Output projection</span>}
+                  {hud.outgoingHero.map((s) => (
+                    <button key={`out-${s.target}`} className={`syn-chip ${s.isInhib ? "inhibitory" : "excitatory"} active`} onClick={() => handleSelectNeuron(s.target)}>
+                      → {topology?.neurons[s.target]?.label ?? s.target} ({fmt(s.weight, 2)})
+                    </button>
+                  ))}
                 </div>
               </div>
             </div>
@@ -554,86 +573,76 @@ export default function App() {
 
           <div className="model-note">
             <AudioLines size={13} />
-            <span><b>Dale’s law enforced</b> — E cells release AMPA (0 mV); I cells release GABA<sub>A</sub> (−75 mV). Click any part to zoom in.</span>
+            <span><b>Hybrid LOD:</b> 100% live population ODEs in Web Worker + 24-compartment HH on the focused hero cell.</span>
           </div>
         </aside>
       </section>
 
-      {/* Synchronized Cluster Analytics: Raster + Dual Vm / Bayesian LFP Trace */}
-      <section className="analytics-grid" aria-label="Network telemetry">
+      {/* 60 FPS HTML5 Canvas Telemetry Row */}
+      <section className="analytics-grid three-col" aria-label="Live streaming telemetry">
         <div className="analytics-card">
           <div className="analytics-head">
-            <div>
-              <span className="plot-overline">POPULATION ACTIVITY</span>
-              <h3>Spike raster ({result.neurons.length} neurons · {result.spikes.length} spikes)</h3>
-            </div>
+            <div><span className="plot-overline">60 FPS CANVAS</span><h3>Live spike raster ({params.neuronCount} cells)</h3></div>
             <span className="trace-legend-inline">
               <span><i style={{ background: "#f5b96e" }} /> E</span>
               <span><i style={{ background: "#c49bff" }} /> I</span>
             </span>
           </div>
-          <SpikeRasterChart
-            result={result}
-            frame={safeFrame}
-            selectedNeuron={safeSelectedNeuron}
+          <LiveRasterCanvas
+            historyRef={historyRef}
+            frameRef={frameRef}
+            selectedNeuron={selectedNeuron}
             onSelectNeuron={handleSelectNeuron}
-            onFrameChange={(next) => {
-              setPlaying(false);
-              setFrame(next);
-            }}
           />
         </div>
 
         <div className="analytics-card">
           <div className="analytics-head">
-            <div>
-              <span className="plot-overline">PROBE TELEMETRY · {neuronMeta.label}</span>
-              <h3>V<sub>m</sub> (mV) &amp; Bayesian LFP posterior (μ ± 2σ)</h3>
-            </div>
+            <div><span className="plot-overline">OSCILLOSCOPE · {neuronMeta?.label ?? "E1"}</span><h3>Hero V<sub>m</sub> &amp; LFP μ ± 95% CI</h3></div>
             <span className="trace-legend-inline">
               <span><i style={{ background: "#f5b96e" }} /> V<sub>m</sub></span>
-              <span><i style={{ background: "#63d8e6" }} /> Φ ± 95% CI</span>
+              <span><i style={{ background: "#63d8e6" }} /> Φ CI</span>
             </span>
           </div>
-          <MembraneAndLfpTrace
-            result={result}
-            frame={safeFrame}
-            selectedNeuron={safeSelectedNeuron}
-            onFrameChange={(next) => {
-              setPlaying(false);
-              setFrame(next);
-            }}
-          />
+          <LiveOscilloscopeCanvas historyRef={historyRef} frameRef={frameRef} />
+        </div>
+
+        <div className="analytics-card">
+          <div className="analytics-head">
+            <div><span className="plot-overline">BRAINWAVE PSD (DFT)</span><h3>LFP power spectrum</h3></div>
+            <span className="trace-legend-inline">
+              <span>θ {Math.round((hud?.bandPowers.theta ?? 0) * 100)}%</span>
+              <span>β {Math.round((hud?.bandPowers.beta ?? 0) * 100)}%</span>
+              <span>γ {Math.round((hud?.bandPowers.gamma ?? 0) * 100)}%</span>
+            </span>
+          </div>
+          <LivePsdCanvas frameRef={frameRef} />
         </div>
       </section>
 
-      {/* Exact Stochastic Single-Patch Markov Comparison & Equations */}
+      {/* Single-Patch Exact Markov HH Reference */}
       <PatchLab />
 
       <footer className="page-footer">
-        <div><span className="footer-logo">N</span> NEURONSIM <span className="footer-divider">/</span> BIOPHYSICAL CLUSTER &amp; BAYESIAN FIELD SIMULATOR</div>
-        <div className="footer-right"><span>HODGKIN–HUXLEY · RUSH–LARSEN · NORMAL–NORMAL BAYES</span></div>
+        <div><span className="footer-logo">N</span> NEURONSIM <span className="footer-divider">/</span> LARGE-SCALE BIOPHYSICAL CORTICAL LAB</div>
+        <div className="footer-right"><span>WEB WORKER · GPU INSTANCING · STDP · BAYESIAN LFP</span></div>
       </footer>
 
       {showAbout && (
         <div className="dialog-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) setShowAbout(false); }}>
           <section className="about-dialog" role="dialog" aria-modal="true" aria-labelledby="about-title">
-            <button ref={closeAboutRef} className="icon-button dialog-close" onClick={() => setShowAbout(false)} aria-label="Close about dialog">×</button>
-            <span className="eyebrow-small">NEURONSIM · ARCHITECTURE</span>
-            <h2 id="about-title">Biophysical ODEs meet Bayesian field inference.</h2>
+            <button ref={closeAboutRef} className="icon-button dialog-close" onClick={() => setShowAbout(false)} aria-label="Close">×</button>
+            <span className="eyebrow-small">NEURONSIM · HYBRID LOD ENGINE</span>
+            <h2 id="about-title">Zero-buffer cortical scale meets organelle zoom.</h2>
             <p>
-              Each neuron in the 10–16 cell cluster integrates a 24-compartment Hodgkin–Huxley cable using
-              Rush–Larsen exponential gating. Synapses follow Dale’s law with delayed bi-exponential AMPA/GABA<sub>A</sub>
-              conductances and probabilistic vesicle release.
+              All 64–512 neurons run conductance-based Izhikevich cortical RS/FS differential equations with
+              delayed AMPA/GABA<sub>A</sub> synapses and online STDP learning inside a dedicated Web Worker.
+              Rendering uses GPU instancing so all somas, dendrites, axons, and up to 1,200 glowing edges stream in only 4 draw calls.
             </p>
             <p>
-              The extracellular potential slice computes Kirchhoff-conserved transmembrane dipole currents
-              (ΣI<sub>m</sub> = 0) and updates a conjugate Normal–Normal Bayesian posterior across space and
-              per-cell probes — quantifying uncertainty (σ), Bayes Factors, Shannon entropy, and ephaptic feedback.
-            </p>
-            <p>
-              Anatomy is illustrative and not to scale; zoom directly into any neuron and enable Cutaway to
-              explore dendritic spines, soma organelles, the axon initial segment, tapered myelin, Nodes of Ranvier, and vesicular boutons.
+              Click any neuron and switch to <b>Focus</b> to seamlessly swap in a full 24-compartment Hodgkin–Huxley
+              cable with translucent Cutaway soma, nucleus, mitochondria, rough ER, dendritic spines, AIS, tapered myelin,
+              Nodes of Ranvier, and vesicular boutons.
             </p>
           </section>
         </div>

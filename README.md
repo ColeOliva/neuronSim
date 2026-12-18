@@ -1,28 +1,26 @@
 # NeuronSim
 
-NeuronSim is an interactive 3D biophysical neuron cluster simulator and anatomy explorer built with React, TypeScript, and Three.js. It combines **multi-compartment Hodgkin–Huxley differential equations**, **Dale's-law synaptic circuits (10, 12, or 16 neurons)**, **conjugate Bayesian extracellular field estimation**, and **seamless macro-to-micro zooming** into sub-cellular neuron structures.
+NeuronSim is an interactive, real-time 3D biophysical cortical lab built with React, TypeScript, Web Workers, and Three.js. It streams **64–512 coupled E/I neurons off-thread with zero buffering**, combining **hybrid conductance-based Izhikevich + 24-compartment Hodgkin–Huxley LOD**, **live STDP plasticity**, **virtual optogenetics & pharmacology**, **conjugate Bayesian LFP estimation**, and **seamless macro-to-organelle 3D zoom**.
 
 ## Key Features
 
-- **10–16 Neuron 3D Biophysical Cluster** (`src/simulation/neuronCluster.ts`)
-  - Four selectable topologies: **Cortical Column**, **Recurrent Ring**, **Feedforward Chain**, and **E/I Balance**.
-  - Diverse cell classes: excitatory pyramidal neurons (`AMPA`, `E = 0 mV`, `τ_rise = 0.35 ms`, `τ_decay = 2.4 ms`) and fast-spiking GABAergic interneurons (`GABA_A`, `E = −75 mV`, `τ_rise = 0.55 ms`, `τ_decay = 5.2 ms`, elevated `g_K`).
-  - Each neuron is modeled as a **24-compartment Hodgkin–Huxley cable** integrated with **Rush–Larsen exponential gating** (`m, h, n` strictly bounded in `[0, 1]`) and integer-step delayed synaptic scheduling.
-  - Probabilistic quantal vesicle release (`p_rel`) and configurable background synaptic bombardment.
+- **Live Zero-Buffer 64–512 Neuron Cortical Slab** (`src/simulation/liveEngine.ts`, `src/simulation/clusterWorker.ts`)
+  - Runs continuously off the main thread in a dedicated **Web Worker** using transferable `Float32Array` snapshots.
+  - Four selectable topologies: **Cortical Slab** (L2/3, L4, L5/6), **Dual Columns**, **Traveling Ring**, and **E/I Balance**.
+  - Hybrid LOD: every cell runs conductance-based Izhikevich RS/FS differential equations (`AMPA` / `GABA_A`, Dale's law) while the focused hero cell simultaneously drives a live **24-compartment Hodgkin–Huxley cable** (`Rush–Larsen` gating).
+  - **Online STDP plasticity** (LTP/LTD on excitatory synapses with live weight ratio readout and reset).
+  - **Virtual perturbation lab**: `ChR2` blue excitation laser, `NpHR` amber silencing laser, `TTX` Na⁺ blocker, `Bicuculline` GABAₐ blocker, background thalamic drive, and movable virtual Neuropixels LFP probe.
+  - **Live Bayesian LFP (`32×32` heatmap + probe)** with Prior/Likelihood/Posterior density curves, `log₁₀ BF₁₀`, Shannon entropy, and rolling **DFT Power Spectral Density (θ / β / γ bands)**.
 
-- **Bayesian Extracellular Potential Field Engine** (`src/simulation/bayesianField.ts`)
-  - Forward volume-conduction LFP model from **Kirchhoff-conserved transmembrane dipole currents** (`I_m,k = κ(V_{k−1} − 2V_k + V_{k+1})`, guaranteeing `Σ I_m,k = 0`).
-  - Closed-form **conjugate Normal–Normal Bayesian posterior update** on a 2D slice plane beneath the cluster (`24×24` linearly interpolated heatmap texture) and at every neuron probe, using Ornstein–Uhlenbeck mean-reverting priors.
-  - Real-time **Prior vs. Likelihood vs. Posterior** density visualization, **95% credible intervals**, analytical **log₁₀ Bayes Factor (`BF₁₀`)**, **probit-integrated posterior firing probability**, **cluster Shannon entropy (bits)**, and configurable **ephaptic feedback** into `V_m`.
+- **GPU-Instanced 3D Renderer & Organelle Zoom** (`src/viewer/MassiveClusterScene.tsx`, `src/viewer/neuronGeometry.ts`)
+  - Renders up to **512 somas, dendritic tufts, axon stalks, and 1,200 glowing synaptic edges** in just **4 draw calls** via `InstancedMesh` and `LineSegments`.
+  - Clicking any neuron and entering **Focus** seamlessly swaps in the ultra-detailed **8-part hero neuron** (Cutaway Soma organelles, Dendritic Spines, AIS, Axon Core, Paranodal Myelin, Nodes of Ranvier, Vesicular Boutons).
 
-- **Zoomable 3D Cluster & Sub-Cellular Anatomy Viewer** (`src/viewer/ClusterScene.tsx`, `src/viewer/neuronGeometry.ts`)
-  - Shared procedural geometry atlas and merged dendrite/spine meshes for smooth interactive rendering across 10–16 neurons.
-  - Seamless zoom from full cluster (`maxDistance = 68`) down to organelle close-up (`minDistance = 0.55`) with smooth eased fly-to transitions that yield immediately on drag/scroll.
-  - **8 explorable anatomical structures**: Dendrites & Spines, Soma & Organelles (toggle **Cutaway** to inspect nucleus, nucleolus, mitochondria & rough ER), Axon Hillock & AIS, Axon Core, Paranodal-Tapered Myelin Sheath, Nodes of Ranvier, Axon Terminals & Vesicular Boutons, and Bayesian LFP Field.
-  - Curved axon-to-dendrite synaptic pathways with traveling pulse particles driven by live synaptic conductances.
+- **60 FPS Streaming Telemetry** (`src/components/LiveCharts.tsx`)
+  - Dedicated HTML5 `<canvas>` live scrolling **spike raster**, dual **`V_m` + Bayesian `Φ ± 95% CI` oscilloscope**, and **brainwave PSD spectrum** (zero React/SVG DOM churn per frame).
 
 - **Exact Stochastic Single-Patch Markov Reference** (`src/simulation/hodgkinHuxley.ts`, `src/components/PatchLab.tsx`)
-  - Simulates an exact **8-state Na⁺ (`m³h`) / 5-state K⁺ (`n⁴`) Markov channel population** using discrete-time Binomial/Multinomial subunit transitions — statistically identical to simulating every individual gate while ~10× faster.
+  - Exact **8-state Na⁺ (`m³h`) / 5-state K⁺ (`n⁴`) Markov channel population** with live gate transition rates, ODEs, and Bayesian equations.
 
 ## Run Locally
 
@@ -34,7 +32,7 @@ npm run dev
 ## Verify & Build
 
 ```sh
-npm test       # Vitest unit tests (HH, cable, Bayesian field, 10-16 neuron cluster)
+npm test       # Vitest unit tests (HH, cable, Bayesian field, cluster & 512-neuron live engine)
 npm run build  # TypeScript check + production Vite bundle
 ```
 
@@ -43,23 +41,22 @@ npm run build  # TypeScript check + production Vite bundle
 ```text
 src/
   anatomy.ts                     # 8 explorable neuron structures & camera focus specs
-  App.tsx                        # Main cluster explorer, HUD, tabbed inspector & controls
+  App.tsx                        # Live Web Worker UI, perturbation controls & 4-tab inspector
   styles.css                     # Responsive dark scientific UI styles
   components/
     AnatomySchematics.tsx        # 2D overview & detailed sub-cellular SVG schematics
-    ClusterCharts.tsx            # Interactive spike raster, Vm + LFP CI trace & Bayes PDFs
+    ClusterCharts.tsx            # Prior/Likelihood/Posterior Bayesian PDF chart
+    LiveCharts.tsx               # 60 FPS canvas raster, oscilloscope & brainwave PSD
     PatchLab.tsx                 # Exact stochastic Markov patch & live ODE reference
   simulation/
     hodgkinHuxley.ts             # HH constants, Rush–Larsen, exact Markov patch solver
     axonCable.ts                 # 3-neuron deterministic cable reference model
     bayesianField.ts             # Kirchhoff LFP forward model & conjugate Bayes updates
-    neuronCluster.ts             # 10/12/16-neuron multi-compartment cluster simulator
-    *.test.ts                    # Validation & convergence unit tests
+    neuronCluster.ts             # Shared neuron metadata, spline & batch 10–16 cell solver
+    liveEngine.ts                # 64–512 neuron live Izhikevich + STDP + Hero HH + PSD engine
+    clusterWorker.ts             # Dedicated Web Worker streaming transferable snapshots
+    *.test.ts                    # Validation & performance unit tests
   viewer/
-    neuronGeometry.ts            # Shared geometry atlas, organelles, spines, myelin & boutons
-    ClusterScene.tsx             # Three.js cluster scene, LFP heatmap & deep-zoom controls
+    neuronGeometry.ts            # Shared organelle/spine/myelin/bouton hero rig builder
+    MassiveClusterScene.tsx      # GPU-instanced 512-neuron slab + hero LOD + laser + probe
 ```
-
-## Scientific Note
-
-NeuronSim is an interactive educational and exploratory simulator. Morphology is illustrative and not to scale; extracellular conductivity (`σ = 0.3 S/m`), axial coupling, and synaptic strengths are chosen to clearly demonstrate biophysical propagation, Dale's law E/I balance, and Bayesian inference over noisy extracellular measurements.
