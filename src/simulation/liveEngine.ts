@@ -39,7 +39,7 @@ export type LiveSimParams = {
 };
 
 export const DEFAULT_LIVE_PARAMS: LiveSimParams = {
-  neuronCount: 256,
+  neuronCount: 16,
   topology: "slab",
   seed: 42,
   backgroundDrive: 5.1,
@@ -139,23 +139,58 @@ function buildLiveLayout(
     let layer = 0;
     let yaw = 0;
     let pitch = 0;
-    // ~22% fast-spiking GABAergic interneurons (Dale's law)
-    const isInhib = (i % 9 === 4) || (i % 13 === 11);
+    // ~22% fast-spiking GABAergic interneurons (Dale's law); small sets keep a crisp E/I mix
+    const isInhib = count <= 1
+      ? false
+      : count === 2
+        ? i === 1
+        : count === 4
+          ? i === 3
+          : (i % 5 === 4);
     const cellType: CellType = isInhib ? "interneuron" : "pyramidal";
 
-    if (topology === "slab") {
+    if (count === 1) {
+      x = -2.2;
+      y = 0;
+      z = 0;
+      yaw = 0;
+      pitch = 0;
+      layer = 0;
+    } else if (count === 2) {
+      x = i === 0 ? -9.5 : 5.5;
+      y = 0;
+      z = 0;
+      yaw = i === 0 ? 0 : Math.PI * 0.15;
+      pitch = 0;
+      layer = i;
+    } else if (count <= 4) {
+      const theta = (i / count) * Math.PI * 2 + 0.4;
+      x = Math.cos(theta) * 10;
+      z = Math.sin(theta) * 8;
+      y = (i % 2 === 0 ? 1.5 : -1.5);
+      yaw = -theta - Math.PI * 0.45;
+      pitch = 0;
+      layer = i % 2;
+    } else if (count <= 8) {
+      const theta = (i / count) * Math.PI * 2;
+      x = Math.cos(theta) * 12.5;
+      z = Math.sin(theta) * 10;
+      y = Math.sin(theta * 2) * 2.4;
+      yaw = -theta - Math.PI * 0.5;
+      pitch = 0;
+      layer = i % 3;
+    } else if (topology === "slab") {
       // Multi-layer 3D cortical tissue block: L2/3 (top), L4 (middle), L5/6 (bottom)
       const frac = i / count;
       layer = frac < 0.36 ? 0 : frac < 0.68 ? 1 : 2;
-      const spreadX = 46;
-      const spreadZ = 34;
+      const spreadX = count <= 16 ? 30 : count <= 32 ? 36 : 42;
+      const spreadZ = count <= 16 ? 22 : count <= 32 ? 27 : 32;
       x = (random() - 0.5) * spreadX;
       z = (random() - 0.5) * spreadZ;
       const baseLayerY = layer === 0 ? 4.8 : layer === 1 ? 0.6 : -3.4;
       y = baseLayerY + (random() - 0.5) * 2.1;
-      // Mild anatomical alignment + natural orientation jitter
-      yaw = (random() - 0.5) * Math.PI * 1.6;
-      pitch = layer === 0 ? -0.2 + (random() - 0.5) * 0.3 : 0.1 + (random() - 0.5) * 0.35;
+      yaw = (random() - 0.5) * Math.PI * 1.4;
+      pitch = layer === 0 ? -0.18 + (random() - 0.5) * 0.25 : 0.08 + (random() - 0.5) * 0.28;
     } else if (topology === "columns") {
       // Two distinct competing cortical columns linked by long-range excitatory bridges
       const col = i < count / 2 ? -1 : 1;
@@ -192,7 +227,7 @@ function buildLiveLayout(
       pitch = (random() - 0.5) * 0.3;
     }
 
-    const scale = isInhib ? 0.36 : 0.44;
+    const scale = count <= 4 ? 0.72 : count <= 16 ? 0.58 : count <= 32 ? 0.5 : isInhib ? 0.38 : 0.44;
     const neuron: ClusterNeuronMeta = {
       id: i,
       label: `${isInhib ? "I" : "E"}${i + 1}`,
@@ -338,7 +373,7 @@ export class LiveClusterEngine {
 
   rebuild(nextParams: Partial<LiveSimParams>): LiveTopologySnapshot {
     this.params = { ...this.params, ...nextParams };
-    const count = Math.max(16, Math.min(512, Math.round(this.params.neuronCount)));
+    const count = Math.max(1, Math.min(512, Math.round(this.params.neuronCount)));
     this.params.neuronCount = count;
     this.random = makeRandom(this.params.seed);
     this.neuronCount = count;
@@ -393,18 +428,19 @@ export class LiveClusterEngine {
     const outLists: number[][] = Array.from({ length: count }, () => []);
     const outWeights: number[][] = Array.from({ length: count }, () => []);
     const inLists: number[][] = Array.from({ length: count }, () => []);
-    const targetDegree = count >= 384 ? 14 : count >= 200 ? 12 : 10;
+    const targetDegree = count <= 1 ? 0 : Math.min(count - 1, count <= 8 ? count - 1 : count <= 32 ? 6 : count <= 64 ? 8 : 12);
     const isRing = this.params.topology === "ring";
     const isCols = this.params.topology === "columns";
 
     for (let i = 0; i < count; i += 1) {
+      if (targetDegree === 0) continue;
       const srcInh = this.isInhib[i] === 1;
       const sx = this.posX[i];
       const sy = this.posY[i];
       const sz = this.posZ[i];
       // Higher inhibition fan-out creates sharp gamma oscillations
-      const desired = srcInh ? targetDegree + 4 : targetDegree;
-      const maxAttempts = Math.min(count * 2, desired * 12);
+      const desired = Math.min(count - 1, srcInh ? targetDegree + 2 : targetDegree);
+      const maxAttempts = Math.min(count * 3, desired * 14);
       const seen = new Set<number>();
 
       for (let a = 0; a < maxAttempts && outLists[i].length < desired; a += 1) {

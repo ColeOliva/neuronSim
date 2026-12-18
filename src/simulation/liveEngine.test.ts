@@ -58,4 +58,13 @@ describe("live hybrid cortical slab engine (64–512 neurons)", () => {
     const afterReset = stdpEngine.advanceMs(2);
     expect(afterReset.meanWeightRatio).toBeCloseTo(1, 2);
   });
+
+  it("handles every readable power-of-two cell count (1, 2, 4, 8, 16, 32, 64)", () => {
+    for (const neuronCount of [1, 2, 4, 8, 16, 32, 64]) {
+      const e = new LiveClusterEngine({ neuronCount, topology: "slab", seed: 42 });
+      const snap = e.advanceMs(4);
+      expect(snap.voltages).toHaveLength(neuronCount);
+      expect(Number.isFinite(snap.probe.posteriorMean)).toBe(true);
+    }
+  });
 });

@@ -32,6 +32,7 @@ import {
   type LiveHistoryBuffers,
 } from "./components/LiveCharts";
 import PatchLab from "./components/PatchLab";
+import SingleNeuronPage from "./components/SingleNeuronPage";
 import type { WorkerCommand, WorkerMessage } from "./simulation/clusterWorker";
 import {
   DEFAULT_LIVE_PARAMS,
@@ -57,6 +58,7 @@ function fmt(v: number, d = 1) {
 }
 
 export default function App() {
+  const [page, setPage] = useState<"cluster" | "single">("cluster");
   const [params, setParams] = useState<LiveSimParams>(DEFAULT_LIVE_PARAMS);
   const [topology, setTopology] = useState<LiveTopologySnapshot | null>(null);
   const [hud, setHud] = useState<LiveFrameSnapshot | null>(null);
@@ -217,9 +219,21 @@ export default function App() {
           <span className="brand-edition">LIVE CORTICAL LAB · WEB WORKER</span>
         </a>
         <div className="topbar-right">
+          <div className="segmented-control top-page-switch" role="tablist" aria-label="Workspace mode">
+            <button role="tab" aria-selected={page === "cluster"} className={page === "cluster" ? "active" : ""} onClick={() => setPage("cluster")}>
+              CLUSTER LAB
+            </button>
+            <button role="tab" aria-selected={page === "single"} className={page === "single" ? "active" : ""} onClick={() => setPage("single")}>
+              SINGLE NEURON
+            </button>
+          </div>
           <span className="prototype-status">
             <span />
-            {topology ? `${topology.neurons.length} NEURONS · ${topology.synapseCount.toLocaleString()} SYNAPSES` : "INITIALIZING…"}
+            {page === "single"
+              ? "FULL DETAIL · 40-COMP HH"
+              : topology
+                ? `${topology.neurons.length} NEURONS · ${topology.synapseCount.toLocaleString()} SYNAPSES`
+                : "INITIALIZING…"}
           </span>
           <button
             className="icon-button help-button"
@@ -232,14 +246,18 @@ export default function App() {
         </div>
       </header>
 
+      {page === "single" ? (
+        <SingleNeuronPage onBackToCluster={() => setPage("cluster")} />
+      ) : (
+      <>
       <section className="intro">
         <div className="eyebrow"><span className="eyebrow-line" /> REAL-TIME HYBRID LOD · ZERO-BUFFER STREAMING</div>
         <div className="intro-row">
           <div>
-            <h1>Large-scale neural slabs, down to the organelle.</h1>
+            <h1>Readable neural circuits, down to the organelle.</h1>
             <p>
-              Stream up to 512 coupled E/I neurons off-thread with STDP plasticity, virtual optogenetics, pharmacology,
-              Bayesian LFP inference, and instant zoom into a live 24-compartment Hodgkin–Huxley neuron.
+              Explore 1 to 64 coupled E/I neurons live off-thread with STDP plasticity, virtual optogenetics,
+              pharmacology, Bayesian LFP inference — or switch to <b>Single Neuron</b> for full sub-cellular detail.
             </p>
           </div>
           <div className="kpi-strip">
@@ -264,10 +282,21 @@ export default function App() {
           </div>
         </div>
         <div className="ribbon-group">
-          <span className="ribbon-label">SCALE</span>
+          <span className="ribbon-label">CELLS</span>
           <div className="segmented-control compact">
-            {[64, 128, 256, 512].map((cnt) => (
-              <button key={cnt} className={params.neuronCount === cnt ? "active" : ""} onClick={() => updateParam("neuronCount", cnt)}>
+            {[1, 2, 4, 8, 16, 32, 64].map((cnt) => (
+              <button
+                key={cnt}
+                className={params.neuronCount === cnt ? "active" : ""}
+                onClick={() => {
+                  if (cnt === 1) {
+                    setPage("single");
+                  } else {
+                    updateParam("neuronCount", cnt);
+                  }
+                }}
+                title={cnt === 1 ? "Open full-detail Single Neuron explorer" : `Simulate ${cnt} coupled neurons`}
+              >
                 {cnt}
               </button>
             ))}
@@ -550,6 +579,9 @@ export default function App() {
               <button className="run-button full-btn" onClick={zapSelected}>
                 <Zap size={13} /> ZAP {neuronMeta.label} NOW
               </button>
+              <button className="chip-toggle full-btn" onClick={() => setPage("single")} style={{ justifyContent: "center" }}>
+                <Focus size={13} /> OPEN FULL-DETAIL NEURON VIEW
+              </button>
               <div className="synapse-list-box">
                 <div className="syn-box-title">INCOMING ({hud.incomingHero.length}+)</div>
                 <div className="syn-chips">
@@ -622,6 +654,8 @@ export default function App() {
 
       {/* Single-Patch Exact Markov HH Reference */}
       <PatchLab />
+      </>
+      )}
 
       <footer className="page-footer">
         <div><span className="footer-logo">N</span> NEURONSIM <span className="footer-divider">/</span> LARGE-SCALE BIOPHYSICAL CORTICAL LAB</div>
