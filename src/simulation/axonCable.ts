@@ -1,4 +1,4 @@
-import { getHhGateRates } from "./hodgkinHuxley";
+import { getHhGateRates, HH_CONSTANTS, rushLarsenStep } from "./hodgkinHuxley";
 
 export type CableSample = {
   time: number;
@@ -43,19 +43,23 @@ export type NetworkResult = {
 export const AXON_COMPARTMENTS = 40;
 export const NETWORK_NEURONS = 3;
 
-const DT = 0.01;
-const DURATION = 50;
+const {
+  DT,
+  DURATION,
+  CAPACITANCE,
+  RESTING_POTENTIAL,
+  MAX_SODIUM_CONDUCTANCE: SODIUM_CONDUCTANCE,
+  MAX_POTASSIUM_CONDUCTANCE: POTASSIUM_CONDUCTANCE,
+  LEAK_CONDUCTANCE,
+  SODIUM_REVERSAL,
+  POTASSIUM_REVERSAL,
+  LEAK_REVERSAL,
+  PULSE_START: STIMULUS_START,
+  PULSE_END: STIMULUS_END,
+} = HH_CONSTANTS;
+
 const COMPARTMENTS = AXON_COMPARTMENTS;
 const AXIAL_COUPLING = 5;
-const CAPACITANCE = 1;
-const SODIUM_CONDUCTANCE = 120;
-const POTASSIUM_CONDUCTANCE = 36;
-const LEAK_CONDUCTANCE = 0.3;
-const SODIUM_REVERSAL = 50;
-const POTASSIUM_REVERSAL = -77;
-const LEAK_REVERSAL = -54.4;
-const STIMULUS_START = 5;
-const STIMULUS_END = 7;
 const NETWORK_CONNECTIONS: SynapseConnection[] = [
   { source: 0, target: 1, type: "excitatory", peakConductance: 0.5, delay: 0.5, decayTime: 2, reversalPotential: 0 },
   { source: 1, target: 2, type: "excitatory", peakConductance: 0.5, delay: 0.5, decayTime: 2, reversalPotential: 0 },
@@ -64,6 +68,10 @@ const NETWORK_CONNECTIONS: SynapseConnection[] = [
 
 function steadyState(alpha: number, beta: number) {
   return alpha / (alpha + beta);
+}
+
+function roundTime(time: number) {
+  return Math.round(time * 1e6) / 1e6;
 }
 
 function simulateCableNetwork(
@@ -76,30 +84,33 @@ function simulateCableNetwork(
   }
 
   const totalCompartments = neuronCount * COMPARTMENTS;
-  const voltage = new Float64Array(totalCompartments).fill(-65);
+  const voltage = new Float64Array(totalCompartments).fill(RESTING_POTENTIAL);
   const m = new Float64Array(totalCompartments);
   const h = new Float64Array(totalCompartments);
   const n = new Float64Array(totalCompartments);
-  const initialRates = getHhGateRates(-65);
+  const initialRates = getHhGateRates(RESTING_POTENTIAL);
   m.fill(steadyState(initialRates.m.alpha, initialRates.m.beta));
   h.fill(steadyState(initialRates.h.alpha, initialRates.h.beta));
   n.fill(steadyState(initialRates.n.alpha, initialRates.n.beta));
 
   const nextVoltage = new Float64Array(totalCompartments);
   const synapticConductances = new Float64Array(connections.length);
-  const pendingEvents: Array<{ connection: number; time: number }> = [];
+  // Use integer step indices to avoid floating-point drift on delayed synaptic delivery
+  const pendingEvents: Array<{ connection: number; triggerStep: number }> = [];
   const samples: NetworkSample[] = [];
   const stepCount = Math.round(DURATION / DT);
   const synapticDecay = connections.map((connection) => Math.exp(-DT / connection.decayTime));
+  const delaySteps = connections.map((connection) => Math.max(1, Math.round(connection.delay / DT)));
 
   for (let step = 0; step <= stepCount; step += 1) {
-    const time = step * DT;
+    const time = roundTime(step * DT);
     for (let event = pendingEvents.length - 1; event >= 0; event -= 1) {
-      if (pendingEvents[event].time > time) continue;
+      if (pendingEvents[event].triggerStep > step) continue;
       const connection = pendingEvents[event].connection;
       synapticConductances[connection] += connections[connection].peakConductance;
       pendingEvents.splice(event, 1);
     }
+
     samples.push({
       time,
       voltages: Array.from({ length: neuronCount }, (_, neuron) =>
@@ -139,17 +150,18 @@ function simulateCableNetwork(
 
         nextVoltage[index] = currentVoltage + (DT / CAPACITANCE)
           * (stimulus - sodiumCurrent - potassiumCurrent - leakCurrent - synapticCurrent + axialCurrent);
-        m[index] += DT * (rates.m.alpha * (1 - m[index]) - rates.m.beta * m[index]);
-        h[index] += DT * (rates.h.alpha * (1 - h[index]) - rates.h.beta * h[index]);
-        n[index] += DT * (rates.n.alpha * (1 - n[index]) - rates.n.beta * n[index]);
+        // Rush–Larsen exponential update keeps gates unconditionally in [0, 1]
+        m[index] = rushLarsenStep(m[index], rates.m.alpha, rates.m.beta, DT);
+        h[index] = rushLarsenStep(h[index], rates.h.alpha, rates.h.beta, DT);
+        n[index] = rushLarsenStep(n[index], rates.n.alpha, rates.n.beta, DT);
       }
     }
 
     for (let connection = 0; connection < connections.length; connection += 1) {
-      const { source, delay } = connections[connection];
+      const { source } = connections[connection];
       const terminal = source * COMPARTMENTS + COMPARTMENTS - 1;
       if (voltage[terminal] <= 0 && nextVoltage[terminal] > 0) {
-        pendingEvents.push({ connection, time: time + DT + delay });
+        pendingEvents.push({ connection, triggerStep: step + 1 + delaySteps[connection] });
       }
       synapticConductances[connection] *= synapticDecay[connection];
     }
