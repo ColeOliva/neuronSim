@@ -1,10 +1,10 @@
 # NeuronSim
 
-NeuronSim is an interactive, real-time 3D biophysical cortical lab built with React, TypeScript, Web Workers, and Three.js. It streams **64–512 coupled E/I neurons off-thread with zero buffering**, combining **hybrid conductance-based Izhikevich + 24-compartment Hodgkin–Huxley LOD**, **live STDP plasticity**, **virtual optogenetics & pharmacology**, **conjugate Bayesian LFP estimation**, and **seamless macro-to-organelle 3D zoom**.
+NeuronSim is an interactive, real-time 3D biophysical cortical lab built with React, TypeScript, Web Workers, and Three.js. It streams **1–64 coupled E/I neurons off-thread in the UI (engine tested up to 512 neurons) with zero buffering**, combining **hybrid conductance-based Izhikevich + 24-compartment Hodgkin–Huxley LOD**, **live STDP plasticity**, **virtual optogenetics & pharmacology**, **conjugate Bayesian LFP estimation**, and **seamless macro-to-organelle 3D zoom**.
 
 ## Key Features
 
-- **Live Zero-Buffer 64–512 Neuron Cortical Slab** (`src/simulation/liveEngine.ts`, `src/simulation/clusterWorker.ts`)
+- **Live Zero-Buffer 1–64 Neuron Cortical Slab (engine tested to 512)** (`src/simulation/liveEngine.ts`, `src/simulation/clusterWorker.ts`)
   - Runs continuously off the main thread in a dedicated **Web Worker** using transferable `Float32Array` snapshots.
   - Four selectable topologies: **Cortical Slab** (L2/3, L4, L5/6), **Dual Columns**, **Traveling Ring**, and **E/I Balance**.
   - Hybrid LOD: every cell runs conductance-based Izhikevich RS/FS differential equations (`AMPA` / `GABA_A`, Dale's law) while the focused hero cell simultaneously drives a live **24-compartment Hodgkin–Huxley cable** (`Rush–Larsen` gating).
@@ -53,7 +53,7 @@ src/
     axonCable.ts                 # 3-neuron deterministic cable reference model
     bayesianField.ts             # Kirchhoff LFP forward model & conjugate Bayes updates
     neuronCluster.ts             # Shared neuron metadata, spline & batch 10–16 cell solver
-    liveEngine.ts                # 64–512 neuron live Izhikevich + STDP + Hero HH + PSD engine
+    liveEngine.ts                # Live Izhikevich + STDP + Hero HH + PSD engine (1–512 cells)
     clusterWorker.ts             # Dedicated Web Worker streaming transferable snapshots
     *.test.ts                    # Validation & performance unit tests
   viewer/
